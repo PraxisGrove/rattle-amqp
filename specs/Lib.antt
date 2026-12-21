@@ -1,0 +1,3 @@
+module Lib {
+    // Public API specification for rattle-amqp (Sans-I/O AMQP 0-9-1 RabbitMQ wire protocol & topic router).
+}

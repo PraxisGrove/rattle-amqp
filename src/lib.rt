@@ -1,0 +1,1290 @@
+// SPDX-License-Identifier: Apache-2.0
+
+//! `rattle-amqp`: Sans-I/O AMQP 0-9-1 wire protocol codec, recursive `FieldTable`,
+//! `BasicProperties` content headers, and topic wildcard router in pure Rattle.
+
+#![targets("x86_64-linux")]
+#![dialect(Rust)]
+
+use std::string::String;
+use std::vec::Vec;
+
+pub const AMQP_PROTOCOL_HEADER: [u8; 8] = *b"AMQP\x00\x00\x09\x01";
+pub const AMQP_FRAME_END: u8 = 0xCE;
+
+pub const FRAME_METHOD: u8 = 1;
+pub const FRAME_HEADER: u8 = 2;
+pub const FRAME_BODY: u8 = 3;
+pub const FRAME_HEARTBEAT: u8 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AmqpError {
+    IncompleteFrame,
+    InvalidFrameEnd(u8),
+    InvalidFrameType(u8),
+    TruncatedPayload,
+    InvalidUtf8,
+    ShortStringTooLong,
+    UnknownFieldTag(u8),
+    UnknownClassMethod(u16, u16),
+}
+
+// ---------------------------------------------------------------------------
+// 1. Recursive FieldTable & AMQP Primitive Wire Helpers
+// ---------------------------------------------------------------------------
+
+pub type FieldTable = Vec<(String, FieldValue)>;
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum FieldValue {
+    Bool(bool),
+    I8(i8),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    LongString(String),
+    ByteArray(Vec<u8>),
+    Timestamp(u64),
+    Table(FieldTable),
+    Array(Vec<FieldValue>),
+    Void,
+}
+
+fn write_short_str(out: &mut Vec<u8>, s: &str) -> Result<(), AmqpError> {
+    if s.len() > 255 {
+        return Err(AmqpError::ShortStringTooLong);
+    }
+    out.push(s.len() as u8);
+    out.extend_from_slice(s.as_bytes());
+    Ok(())
+}
+
+fn read_short_str(buf: &[u8], pos: &mut usize) -> Result<String, AmqpError> {
+    if *pos >= buf.len() {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let n = buf[*pos] as usize;
+    *pos += 1;
+    if buf.len() - *pos < n {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let s = std::str::from_utf8(&buf[*pos..*pos + n])
+        .map_err(|_| AmqpError::InvalidUtf8)?
+        .to_string();
+    *pos += n;
+    Ok(s)
+}
+
+fn write_long_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+fn read_long_bytes(buf: &[u8], pos: &mut usize) -> Result<Vec<u8>, AmqpError> {
+    if buf.len() - *pos < 4 {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let n = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]) as usize;
+    *pos += 4;
+    if buf.len() - *pos < n {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let v = buf[*pos..*pos + n].to_vec();
+    *pos += n;
+    Ok(v)
+}
+
+fn read_long_str(buf: &[u8], pos: &mut usize) -> Result<String, AmqpError> {
+    let v = read_long_bytes(buf, pos)?;
+    String::from_utf8(v).map_err(|_| AmqpError::InvalidUtf8)
+}
+
+fn read_u16_be(buf: &[u8], pos: &mut usize) -> Result<u16, AmqpError> {
+    if buf.len() - *pos < 2 {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let v = u16::from_be_bytes([buf[*pos], buf[*pos + 1]]);
+    *pos += 2;
+    Ok(v)
+}
+
+fn read_u32_be(buf: &[u8], pos: &mut usize) -> Result<u32, AmqpError> {
+    if buf.len() - *pos < 4 {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let v = u32::from_be_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+    *pos += 4;
+    Ok(v)
+}
+
+fn read_u64_be(buf: &[u8], pos: &mut usize) -> Result<u64, AmqpError> {
+    if buf.len() - *pos < 8 {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let mut b = [0u8; 8];
+    b.copy_from_slice(&buf[*pos..*pos + 8]);
+    *pos += 8;
+    Ok(u64::from_be_bytes(b))
+}
+
+pub fn encode_field_table(out: &mut Vec<u8>, table: &FieldTable) -> Result<(), AmqpError> {
+    let mut inner = Vec::new();
+    for (k, v) in table {
+        write_short_str(&mut inner, k)?;
+        encode_field_value(&mut inner, v)?;
+    }
+    write_long_bytes(out, &inner);
+    Ok(())
+}
+
+pub fn decode_field_table(buf: &[u8], pos: &mut usize) -> Result<FieldTable, AmqpError> {
+    let raw = read_long_bytes(buf, pos)?;
+    let mut inner_pos = 0usize;
+    let mut table = Vec::new();
+    while inner_pos < raw.len() {
+        let k = read_short_str(&raw, &mut inner_pos)?;
+        let v = decode_field_value(&raw, &mut inner_pos)?;
+        table.push((k, v));
+    }
+    Ok(table)
+}
+
+fn encode_field_value(out: &mut Vec<u8>, val: &FieldValue) -> Result<(), AmqpError> {
+    match val {
+        FieldValue::Bool(b) => {
+            out.push(b't');
+            out.push(if *b { 1 } else { 0 });
+        }
+        FieldValue::I8(v) => {
+            out.push(b'b');
+            out.push(*v as u8);
+        }
+        FieldValue::I16(v) => {
+            out.push(b's');
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        FieldValue::I32(v) => {
+            out.push(b'I');
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        FieldValue::I64(v) => {
+            out.push(b'l');
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        FieldValue::F64(v) => {
+            out.push(b'd');
+            out.extend_from_slice(&v.to_bits().to_be_bytes());
+        }
+        FieldValue::LongString(s) => {
+            out.push(b'S');
+            write_long_bytes(out, s.as_bytes());
+        }
+        FieldValue::ByteArray(b) => {
+            out.push(b'x');
+            write_long_bytes(out, b);
+        }
+        FieldValue::Timestamp(ts) => {
+            out.push(b'T');
+            out.extend_from_slice(&ts.to_be_bytes());
+        }
+        FieldValue::Table(t) => {
+            out.push(b'F');
+            encode_field_table(out, t)?;
+        }
+        FieldValue::Array(items) => {
+            out.push(b'A');
+            let mut arr_bytes = Vec::new();
+            for item in items {
+                encode_field_value(&mut arr_bytes, item)?;
+            }
+            write_long_bytes(out, &arr_bytes);
+        }
+        FieldValue::Void => {
+            out.push(b'V');
+        }
+    }
+    Ok(())
+}
+
+fn decode_field_value(buf: &[u8], pos: &mut usize) -> Result<FieldValue, AmqpError> {
+    if *pos >= buf.len() {
+        return Err(AmqpError::TruncatedPayload);
+    }
+    let tag = buf[*pos];
+    *pos += 1;
+    match tag {
+        b't' => {
+            if *pos >= buf.len() {
+                return Err(AmqpError::TruncatedPayload);
+            }
+            let b = buf[*pos] != 0;
+            *pos += 1;
+            Ok(FieldValue::Bool(b))
+        }
+        b'b' => {
+            if *pos >= buf.len() {
+                return Err(AmqpError::TruncatedPayload);
+            }
+            let v = buf[*pos] as i8;
+            *pos += 1;
+            Ok(FieldValue::I8(v))
+        }
+        b's' => Ok(FieldValue::I16(read_u16_be(buf, pos)? as i16)),
+        b'I' => Ok(FieldValue::I32(read_u32_be(buf, pos)? as i32)),
+        b'l' => Ok(FieldValue::I64(read_u64_be(buf, pos)? as i64)),
+        b'd' => Ok(FieldValue::F64(f64::from_bits(read_u64_be(buf, pos)?))),
+        b'S' => Ok(FieldValue::LongString(read_long_str(buf, pos)?)),
+        b'x' => Ok(FieldValue::ByteArray(read_long_bytes(buf, pos)?)),
+        b'T' => Ok(FieldValue::Timestamp(read_u64_be(buf, pos)?)),
+        b'F' => Ok(FieldValue::Table(decode_field_table(buf, pos)?)),
+        b'A' => {
+            let raw = read_long_bytes(buf, pos)?;
+            let mut ap = 0usize;
+            let mut items = Vec::new();
+            while ap < raw.len() {
+                items.push(decode_field_value(&raw, &mut ap)?);
+            }
+            Ok(FieldValue::Array(items))
+        }
+        b'V' => Ok(FieldValue::Void),
+        other => Err(AmqpError::UnknownFieldTag(other)),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 2. AMQP 0-9-1 Methods & BasicProperties Content Header
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AmqpMethod {
+    ConnectionStart {
+        version_major: u8,
+        version_minor: u8,
+        server_properties: FieldTable,
+        mechanisms: String,
+        locales: String,
+    },
+    ConnectionStartOk {
+        client_properties: FieldTable,
+        mechanism: String,
+        response: Vec<u8>,
+        locale: String,
+    },
+    ConnectionTune {
+        channel_max: u16,
+        frame_max: u32,
+        heartbeat: u16,
+    },
+    ConnectionTuneOk {
+        channel_max: u16,
+        frame_max: u32,
+        heartbeat: u16,
+    },
+    ConnectionOpen {
+        virtual_host: String,
+    },
+    ConnectionOpenOk,
+    ConnectionClose {
+        reply_code: u16,
+        reply_text: String,
+        class_id: u16,
+        method_id: u16,
+    },
+    ConnectionCloseOk,
+    ChannelOpen,
+    ChannelOpenOk,
+    ChannelClose {
+        reply_code: u16,
+        reply_text: String,
+        class_id: u16,
+        method_id: u16,
+    },
+    ChannelCloseOk,
+    ExchangeDeclare {
+        exchange: String,
+        exchange_type: String,
+        passive: bool,
+        durable: bool,
+        auto_delete: bool,
+        internal: bool,
+        no_wait: bool,
+        arguments: FieldTable,
+    },
+    ExchangeDeclareOk,
+    QueueDeclare {
+        queue: String,
+        passive: bool,
+        durable: bool,
+        exclusive: bool,
+        auto_delete: bool,
+        no_wait: bool,
+        arguments: FieldTable,
+    },
+    QueueDeclareOk {
+        queue: String,
+        message_count: u32,
+        consumer_count: u32,
+    },
+    QueueBind {
+        queue: String,
+        exchange: String,
+        routing_key: String,
+        no_wait: bool,
+        arguments: FieldTable,
+    },
+    QueueBindOk,
+    BasicQos {
+        prefetch_size: u32,
+        prefetch_count: u16,
+        global: bool,
+    },
+    BasicQosOk,
+    BasicConsume {
+        queue: String,
+        consumer_tag: String,
+        no_local: bool,
+        no_ack: bool,
+        exclusive: bool,
+        no_wait: bool,
+        arguments: FieldTable,
+    },
+    BasicConsumeOk {
+        consumer_tag: String,
+    },
+    BasicPublish {
+        exchange: String,
+        routing_key: String,
+        mandatory: bool,
+        immediate: bool,
+    },
+    BasicDeliver {
+        consumer_tag: String,
+        delivery_tag: u64,
+        redelivered: bool,
+        exchange: String,
+        routing_key: String,
+    },
+    BasicAck {
+        delivery_tag: u64,
+        multiple: bool,
+    },
+    BasicNack {
+        delivery_tag: u64,
+        multiple: bool,
+        requeue: bool,
+    },
+}
+
+impl AmqpMethod {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, AmqpError> {
+        let mut out = Vec::with_capacity(64);
+        match self {
+            AmqpMethod::ConnectionStart {
+                version_major,
+                version_minor,
+                server_properties,
+                mechanisms,
+                locales,
+            } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.push(*version_major);
+                out.push(*version_minor);
+                encode_field_table(&mut out, server_properties)?;
+                write_long_bytes(&mut out, mechanisms.as_bytes());
+                write_long_bytes(&mut out, locales.as_bytes());
+            }
+            AmqpMethod::ConnectionStartOk {
+                client_properties,
+                mechanism,
+                response,
+                locale,
+            } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&11u16.to_be_bytes());
+                encode_field_table(&mut out, client_properties)?;
+                write_short_str(&mut out, mechanism)?;
+                write_long_bytes(&mut out, response);
+                write_short_str(&mut out, locale)?;
+            }
+            AmqpMethod::ConnectionTune {
+                channel_max,
+                frame_max,
+                heartbeat,
+            } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&30u16.to_be_bytes());
+                out.extend_from_slice(&channel_max.to_be_bytes());
+                out.extend_from_slice(&frame_max.to_be_bytes());
+                out.extend_from_slice(&heartbeat.to_be_bytes());
+            }
+            AmqpMethod::ConnectionTuneOk {
+                channel_max,
+                frame_max,
+                heartbeat,
+            } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&31u16.to_be_bytes());
+                out.extend_from_slice(&channel_max.to_be_bytes());
+                out.extend_from_slice(&frame_max.to_be_bytes());
+                out.extend_from_slice(&heartbeat.to_be_bytes());
+            }
+            AmqpMethod::ConnectionOpen { virtual_host } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&40u16.to_be_bytes());
+                write_short_str(&mut out, virtual_host)?;
+                out.push(0); // reserved-1 shortstr
+                out.push(0); // reserved-2 bit
+            }
+            AmqpMethod::ConnectionOpenOk => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&41u16.to_be_bytes());
+                out.push(0); // reserved-1 shortstr
+            }
+            AmqpMethod::ConnectionClose {
+                reply_code,
+                reply_text,
+                class_id,
+                method_id,
+            } => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&50u16.to_be_bytes());
+                out.extend_from_slice(&reply_code.to_be_bytes());
+                write_short_str(&mut out, reply_text)?;
+                out.extend_from_slice(&class_id.to_be_bytes());
+                out.extend_from_slice(&method_id.to_be_bytes());
+            }
+            AmqpMethod::ConnectionCloseOk => {
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&51u16.to_be_bytes());
+            }
+            AmqpMethod::ChannelOpen => {
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.push(0);
+            }
+            AmqpMethod::ChannelOpenOk => {
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&11u16.to_be_bytes());
+                write_long_bytes(&mut out, &[]);
+            }
+            AmqpMethod::ChannelClose {
+                reply_code,
+                reply_text,
+                class_id,
+                method_id,
+            } => {
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&40u16.to_be_bytes());
+                out.extend_from_slice(&reply_code.to_be_bytes());
+                write_short_str(&mut out, reply_text)?;
+                out.extend_from_slice(&class_id.to_be_bytes());
+                out.extend_from_slice(&method_id.to_be_bytes());
+            }
+            AmqpMethod::ChannelCloseOk => {
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&41u16.to_be_bytes());
+            }
+            AmqpMethod::ExchangeDeclare {
+                exchange,
+                exchange_type,
+                passive,
+                durable,
+                auto_delete,
+                internal,
+                no_wait,
+                arguments,
+            } => {
+                out.extend_from_slice(&40u16.to_be_bytes());
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes()); // reserved ticket
+                write_short_str(&mut out, exchange)?;
+                write_short_str(&mut out, exchange_type)?;
+                let bits = (*passive as u8)
+                    | ((*durable as u8) << 1)
+                    | ((*auto_delete as u8) << 2)
+                    | ((*internal as u8) << 3)
+                    | ((*no_wait as u8) << 4);
+                out.push(bits);
+                encode_field_table(&mut out, arguments)?;
+            }
+            AmqpMethod::ExchangeDeclareOk => {
+                out.extend_from_slice(&40u16.to_be_bytes());
+                out.extend_from_slice(&11u16.to_be_bytes());
+            }
+            AmqpMethod::QueueDeclare {
+                queue,
+                passive,
+                durable,
+                exclusive,
+                auto_delete,
+                no_wait,
+                arguments,
+            } => {
+                out.extend_from_slice(&50u16.to_be_bytes());
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                write_short_str(&mut out, queue)?;
+                let bits = (*passive as u8)
+                    | ((*durable as u8) << 1)
+                    | ((*exclusive as u8) << 2)
+                    | ((*auto_delete as u8) << 3)
+                    | ((*no_wait as u8) << 4);
+                out.push(bits);
+                encode_field_table(&mut out, arguments)?;
+            }
+            AmqpMethod::QueueDeclareOk {
+                queue,
+                message_count,
+                consumer_count,
+            } => {
+                out.extend_from_slice(&50u16.to_be_bytes());
+                out.extend_from_slice(&11u16.to_be_bytes());
+                write_short_str(&mut out, queue)?;
+                out.extend_from_slice(&message_count.to_be_bytes());
+                out.extend_from_slice(&consumer_count.to_be_bytes());
+            }
+            AmqpMethod::QueueBind {
+                queue,
+                exchange,
+                routing_key,
+                no_wait,
+                arguments,
+            } => {
+                out.extend_from_slice(&50u16.to_be_bytes());
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                write_short_str(&mut out, queue)?;
+                write_short_str(&mut out, exchange)?;
+                write_short_str(&mut out, routing_key)?;
+                out.push(*no_wait as u8);
+                encode_field_table(&mut out, arguments)?;
+            }
+            AmqpMethod::QueueBindOk => {
+                out.extend_from_slice(&50u16.to_be_bytes());
+                out.extend_from_slice(&21u16.to_be_bytes());
+            }
+            AmqpMethod::BasicQos {
+                prefetch_size,
+                prefetch_count,
+                global,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&10u16.to_be_bytes());
+                out.extend_from_slice(&prefetch_size.to_be_bytes());
+                out.extend_from_slice(&prefetch_count.to_be_bytes());
+                out.push(*global as u8);
+            }
+            AmqpMethod::BasicQosOk => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&11u16.to_be_bytes());
+            }
+            AmqpMethod::BasicConsume {
+                queue,
+                consumer_tag,
+                no_local,
+                no_ack,
+                exclusive,
+                no_wait,
+                arguments,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&20u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                write_short_str(&mut out, queue)?;
+                write_short_str(&mut out, consumer_tag)?;
+                let bits = (*no_local as u8)
+                    | ((*no_ack as u8) << 1)
+                    | ((*exclusive as u8) << 2)
+                    | ((*no_wait as u8) << 3);
+                out.push(bits);
+                encode_field_table(&mut out, arguments)?;
+            }
+            AmqpMethod::BasicConsumeOk { consumer_tag } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&21u16.to_be_bytes());
+                write_short_str(&mut out, consumer_tag)?;
+            }
+            AmqpMethod::BasicPublish {
+                exchange,
+                routing_key,
+                mandatory,
+                immediate,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&40u16.to_be_bytes());
+                out.extend_from_slice(&0u16.to_be_bytes());
+                write_short_str(&mut out, exchange)?;
+                write_short_str(&mut out, routing_key)?;
+                out.push((*mandatory as u8) | ((*immediate as u8) << 1));
+            }
+            AmqpMethod::BasicDeliver {
+                consumer_tag,
+                delivery_tag,
+                redelivered,
+                exchange,
+                routing_key,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&60u16.to_be_bytes());
+                write_short_str(&mut out, consumer_tag)?;
+                out.extend_from_slice(&delivery_tag.to_be_bytes());
+                out.push(*redelivered as u8);
+                write_short_str(&mut out, exchange)?;
+                write_short_str(&mut out, routing_key)?;
+            }
+            AmqpMethod::BasicAck {
+                delivery_tag,
+                multiple,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&80u16.to_be_bytes());
+                out.extend_from_slice(&delivery_tag.to_be_bytes());
+                out.push(*multiple as u8);
+            }
+            AmqpMethod::BasicNack {
+                delivery_tag,
+                multiple,
+                requeue,
+            } => {
+                out.extend_from_slice(&60u16.to_be_bytes());
+                out.extend_from_slice(&120u16.to_be_bytes());
+                out.extend_from_slice(&delivery_tag.to_be_bytes());
+                out.push((*multiple as u8) | ((*requeue as u8) << 1));
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn decode_payload(buf: &[u8]) -> Result<AmqpMethod, AmqpError> {
+        let mut pos = 0usize;
+        let class_id = read_u16_be(buf, &mut pos)?;
+        let method_id = read_u16_be(buf, &mut pos)?;
+        match (class_id, method_id) {
+            (10, 10) => {
+                if buf.len() - pos < 2 {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let version_major = buf[pos];
+                let version_minor = buf[pos + 1];
+                pos += 2;
+                let server_properties = decode_field_table(buf, &mut pos)?;
+                let mechanisms = read_long_str(buf, &mut pos)?;
+                let locales = read_long_str(buf, &mut pos)?;
+                Ok(AmqpMethod::ConnectionStart {
+                    version_major,
+                    version_minor,
+                    server_properties,
+                    mechanisms,
+                    locales,
+                })
+            }
+            (10, 11) => {
+                let client_properties = decode_field_table(buf, &mut pos)?;
+                let mechanism = read_short_str(buf, &mut pos)?;
+                let response = read_long_bytes(buf, &mut pos)?;
+                let locale = read_short_str(buf, &mut pos)?;
+                Ok(AmqpMethod::ConnectionStartOk {
+                    client_properties,
+                    mechanism,
+                    response,
+                    locale,
+                })
+            }
+            (10, 30) => Ok(AmqpMethod::ConnectionTune {
+                channel_max: read_u16_be(buf, &mut pos)?,
+                frame_max: read_u32_be(buf, &mut pos)?,
+                heartbeat: read_u16_be(buf, &mut pos)?,
+            }),
+            (10, 31) => Ok(AmqpMethod::ConnectionTuneOk {
+                channel_max: read_u16_be(buf, &mut pos)?,
+                frame_max: read_u32_be(buf, &mut pos)?,
+                heartbeat: read_u16_be(buf, &mut pos)?,
+            }),
+            (10, 40) => {
+                let virtual_host = read_short_str(buf, &mut pos)?;
+                let _ = read_short_str(buf, &mut pos)?;
+                Ok(AmqpMethod::ConnectionOpen { virtual_host })
+            }
+            (10, 41) => Ok(AmqpMethod::ConnectionOpenOk),
+            (10, 50) => Ok(AmqpMethod::ConnectionClose {
+                reply_code: read_u16_be(buf, &mut pos)?,
+                reply_text: read_short_str(buf, &mut pos)?,
+                class_id: read_u16_be(buf, &mut pos)?,
+                method_id: read_u16_be(buf, &mut pos)?,
+            }),
+            (10, 51) => Ok(AmqpMethod::ConnectionCloseOk),
+            (20, 10) => Ok(AmqpMethod::ChannelOpen),
+            (20, 11) => Ok(AmqpMethod::ChannelOpenOk),
+            (20, 40) => Ok(AmqpMethod::ChannelClose {
+                reply_code: read_u16_be(buf, &mut pos)?,
+                reply_text: read_short_str(buf, &mut pos)?,
+                class_id: read_u16_be(buf, &mut pos)?,
+                method_id: read_u16_be(buf, &mut pos)?,
+            }),
+            (20, 41) => Ok(AmqpMethod::ChannelCloseOk),
+            (40, 10) => {
+                let _ticket = read_u16_be(buf, &mut pos)?;
+                let exchange = read_short_str(buf, &mut pos)?;
+                let exchange_type = read_short_str(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let bits = buf[pos];
+                pos += 1;
+                let arguments = decode_field_table(buf, &mut pos)?;
+                Ok(AmqpMethod::ExchangeDeclare {
+                    exchange,
+                    exchange_type,
+                    passive: (bits & 1) != 0,
+                    durable: (bits & 2) != 0,
+                    auto_delete: (bits & 4) != 0,
+                    internal: (bits & 8) != 0,
+                    no_wait: (bits & 16) != 0,
+                    arguments,
+                })
+            }
+            (40, 11) => Ok(AmqpMethod::ExchangeDeclareOk),
+            (50, 10) => {
+                let _ticket = read_u16_be(buf, &mut pos)?;
+                let queue = read_short_str(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let bits = buf[pos];
+                pos += 1;
+                let arguments = decode_field_table(buf, &mut pos)?;
+                Ok(AmqpMethod::QueueDeclare {
+                    queue,
+                    passive: (bits & 1) != 0,
+                    durable: (bits & 2) != 0,
+                    exclusive: (bits & 4) != 0,
+                    auto_delete: (bits & 8) != 0,
+                    no_wait: (bits & 16) != 0,
+                    arguments,
+                })
+            }
+            (50, 11) => Ok(AmqpMethod::QueueDeclareOk {
+                queue: read_short_str(buf, &mut pos)?,
+                message_count: read_u32_be(buf, &mut pos)?,
+                consumer_count: read_u32_be(buf, &mut pos)?,
+            }),
+            (50, 20) => {
+                let _ticket = read_u16_be(buf, &mut pos)?;
+                let queue = read_short_str(buf, &mut pos)?;
+                let exchange = read_short_str(buf, &mut pos)?;
+                let routing_key = read_short_str(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let no_wait = (buf[pos] & 1) != 0;
+                pos += 1;
+                let arguments = decode_field_table(buf, &mut pos)?;
+                Ok(AmqpMethod::QueueBind {
+                    queue,
+                    exchange,
+                    routing_key,
+                    no_wait,
+                    arguments,
+                })
+            }
+            (50, 21) => Ok(AmqpMethod::QueueBindOk),
+            (60, 10) => {
+                let prefetch_size = read_u32_be(buf, &mut pos)?;
+                let prefetch_count = read_u16_be(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let global = (buf[pos] & 1) != 0;
+                Ok(AmqpMethod::BasicQos {
+                    prefetch_size,
+                    prefetch_count,
+                    global,
+                })
+            }
+            (60, 11) => Ok(AmqpMethod::BasicQosOk),
+            (60, 20) => {
+                let _ticket = read_u16_be(buf, &mut pos)?;
+                let queue = read_short_str(buf, &mut pos)?;
+                let consumer_tag = read_short_str(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let bits = buf[pos];
+                pos += 1;
+                let arguments = decode_field_table(buf, &mut pos)?;
+                Ok(AmqpMethod::BasicConsume {
+                    queue,
+                    consumer_tag,
+                    no_local: (bits & 1) != 0,
+                    no_ack: (bits & 2) != 0,
+                    exclusive: (bits & 4) != 0,
+                    no_wait: (bits & 8) != 0,
+                    arguments,
+                })
+            }
+            (60, 21) => Ok(AmqpMethod::BasicConsumeOk {
+                consumer_tag: read_short_str(buf, &mut pos)?,
+            }),
+            (60, 40) => {
+                let _ticket = read_u16_be(buf, &mut pos)?;
+                let exchange = read_short_str(buf, &mut pos)?;
+                let routing_key = read_short_str(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let bits = buf[pos];
+                Ok(AmqpMethod::BasicPublish {
+                    exchange,
+                    routing_key,
+                    mandatory: (bits & 1) != 0,
+                    immediate: (bits & 2) != 0,
+                })
+            }
+            (60, 60) => {
+                let consumer_tag = read_short_str(buf, &mut pos)?;
+                let delivery_tag = read_u64_be(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let redelivered = (buf[pos] & 1) != 0;
+                pos += 1;
+                let exchange = read_short_str(buf, &mut pos)?;
+                let routing_key = read_short_str(buf, &mut pos)?;
+                Ok(AmqpMethod::BasicDeliver {
+                    consumer_tag,
+                    delivery_tag,
+                    redelivered,
+                    exchange,
+                    routing_key,
+                })
+            }
+            (60, 80) => {
+                let delivery_tag = read_u64_be(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                Ok(AmqpMethod::BasicAck {
+                    delivery_tag,
+                    multiple: (buf[pos] & 1) != 0,
+                })
+            }
+            (60, 120) => {
+                let delivery_tag = read_u64_be(buf, &mut pos)?;
+                if pos >= buf.len() {
+                    return Err(AmqpError::TruncatedPayload);
+                }
+                let bits = buf[pos];
+                Ok(AmqpMethod::BasicNack {
+                    delivery_tag,
+                    multiple: (bits & 1) != 0,
+                    requeue: (bits & 2) != 0,
+                })
+            }
+            _ => Err(AmqpError::UnknownClassMethod(class_id, method_id)),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BasicProperties {
+    pub content_type: Option<String>,
+    pub content_encoding: Option<String>,
+    pub headers: Option<FieldTable>,
+    pub delivery_mode: Option<u8>,
+    pub priority: Option<u8>,
+    pub correlation_id: Option<String>,
+    pub reply_to: Option<String>,
+    pub expiration: Option<String>,
+    pub message_id: Option<String>,
+    pub timestamp: Option<u64>,
+    pub type_name: Option<String>,
+    pub user_id: Option<String>,
+    pub app_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ContentHeader {
+    pub class_id: u16,
+    pub body_size: u64,
+    pub properties: BasicProperties,
+}
+
+impl ContentHeader {
+    pub fn encode_payload(&self) -> Result<Vec<u8>, AmqpError> {
+        let mut flags = 0u16;
+        let mut props = Vec::new();
+        let p = &self.properties;
+        if let Some(ref v) = p.content_type {
+            flags |= 1 << 15;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.content_encoding {
+            flags |= 1 << 14;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.headers {
+            flags |= 1 << 13;
+            encode_field_table(&mut props, v)?;
+        }
+        if let Some(v) = p.delivery_mode {
+            flags |= 1 << 12;
+            props.push(v);
+        }
+        if let Some(v) = p.priority {
+            flags |= 1 << 11;
+            props.push(v);
+        }
+        if let Some(ref v) = p.correlation_id {
+            flags |= 1 << 10;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.reply_to {
+            flags |= 1 << 9;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.expiration {
+            flags |= 1 << 8;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.message_id {
+            flags |= 1 << 7;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(v) = p.timestamp {
+            flags |= 1 << 6;
+            props.extend_from_slice(&v.to_be_bytes());
+        }
+        if let Some(ref v) = p.type_name {
+            flags |= 1 << 5;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.user_id {
+            flags |= 1 << 4;
+            write_short_str(&mut props, v)?;
+        }
+        if let Some(ref v) = p.app_id {
+            flags |= 1 << 3;
+            write_short_str(&mut props, v)?;
+        }
+
+        let mut out = Vec::with_capacity(14 + props.len());
+        out.extend_from_slice(&self.class_id.to_be_bytes());
+        out.extend_from_slice(&0u16.to_be_bytes()); // weight = 0
+        out.extend_from_slice(&self.body_size.to_be_bytes());
+        out.extend_from_slice(&flags.to_be_bytes());
+        out.extend_from_slice(&props);
+        Ok(out)
+    }
+
+    pub fn decode_payload(buf: &[u8]) -> Result<ContentHeader, AmqpError> {
+        let mut pos = 0usize;
+        let class_id = read_u16_be(buf, &mut pos)?;
+        let _weight = read_u16_be(buf, &mut pos)?;
+        let body_size = read_u64_be(buf, &mut pos)?;
+        let flags = read_u16_be(buf, &mut pos)?;
+
+        let mut p = BasicProperties::default();
+        if (flags & (1 << 15)) != 0 {
+            p.content_type = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 14)) != 0 {
+            p.content_encoding = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 13)) != 0 {
+            p.headers = Some(decode_field_table(buf, &mut pos)?);
+        }
+        if (flags & (1 << 12)) != 0 {
+            if pos >= buf.len() {
+                return Err(AmqpError::TruncatedPayload);
+            }
+            p.delivery_mode = Some(buf[pos]);
+            pos += 1;
+        }
+        if (flags & (1 << 11)) != 0 {
+            if pos >= buf.len() {
+                return Err(AmqpError::TruncatedPayload);
+            }
+            p.priority = Some(buf[pos]);
+            pos += 1;
+        }
+        if (flags & (1 << 10)) != 0 {
+            p.correlation_id = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 9)) != 0 {
+            p.reply_to = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 8)) != 0 {
+            p.expiration = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 7)) != 0 {
+            p.message_id = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 6)) != 0 {
+            p.timestamp = Some(read_u64_be(buf, &mut pos)?);
+        }
+        if (flags & (1 << 5)) != 0 {
+            p.type_name = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 4)) != 0 {
+            p.user_id = Some(read_short_str(buf, &mut pos)?);
+        }
+        if (flags & (1 << 3)) != 0 {
+            p.app_id = Some(read_short_str(buf, &mut pos)?);
+        }
+        Ok(ContentHeader {
+            class_id,
+            body_size,
+            properties: p,
+        })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3. AMQP 0-9-1 Frame Envelope & Multi-Frame Message Helper + Topic Router
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum AmqpFrame {
+    Method { channel: u16, method: AmqpMethod },
+    Header { channel: u16, header: ContentHeader },
+    Body { channel: u16, chunk: Vec<u8> },
+    Heartbeat,
+}
+
+impl AmqpFrame {
+    pub fn encode(&self) -> Result<Vec<u8>, AmqpError> {
+        let (ft, channel, payload) = match self {
+            AmqpFrame::Method { channel, method } => {
+                (FRAME_METHOD, *channel, method.encode_payload()?)
+            }
+            AmqpFrame::Header { channel, header } => {
+                (FRAME_HEADER, *channel, header.encode_payload()?)
+            }
+            AmqpFrame::Body { channel, chunk } => (FRAME_BODY, *channel, chunk.clone()),
+            AmqpFrame::Heartbeat => (FRAME_HEARTBEAT, 0u16, Vec::new()),
+        };
+        let mut out = Vec::with_capacity(8 + payload.len());
+        out.push(ft);
+        out.extend_from_slice(&channel.to_be_bytes());
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(&payload);
+        out.push(AMQP_FRAME_END);
+        Ok(out)
+    }
+
+    /// Decodes a single AMQP 0-9-1 frame from `wire`, returning `(frame, bytes_consumed)`.
+    pub fn decode(wire: &[u8]) -> Result<(AmqpFrame, usize), AmqpError> {
+        if wire.len() < 8 {
+            return Err(AmqpError::IncompleteFrame);
+        }
+        let ft = wire[0];
+        let channel = u16::from_be_bytes([wire[1], wire[2]]);
+        let size = u32::from_be_bytes([wire[3], wire[4], wire[5], wire[6]]) as usize;
+        if wire.len() < 8 + size {
+            return Err(AmqpError::IncompleteFrame);
+        }
+        let end_marker = wire[7 + size];
+        if end_marker != AMQP_FRAME_END {
+            return Err(AmqpError::InvalidFrameEnd(end_marker));
+        }
+        let payload = &wire[7..7 + size];
+        let frame = match ft {
+            FRAME_METHOD => AmqpFrame::Method {
+                channel,
+                method: AmqpMethod::decode_payload(payload)?,
+            },
+            FRAME_HEADER => AmqpFrame::Header {
+                channel,
+                header: ContentHeader::decode_payload(payload)?,
+            },
+            FRAME_BODY => AmqpFrame::Body {
+                channel,
+                chunk: payload.to_vec(),
+            },
+            FRAME_HEARTBEAT => AmqpFrame::Heartbeat,
+            other => return Err(AmqpError::InvalidFrameType(other)),
+        };
+        Ok((frame, 8 + size))
+    }
+}
+
+/// Encodes a complete `Basic.Publish` sequence (`METHOD` + `HEADER` + chunked `BODY` frames).
+pub fn encode_basic_publish_frames(
+    channel: u16,
+    exchange: &str,
+    routing_key: &str,
+    properties: BasicProperties,
+    body: &[u8],
+    max_body_chunk: usize,
+) -> Result<Vec<u8>, AmqpError> {
+    let chunk_cap = if max_body_chunk == 0 { 131_072 } else { max_body_chunk };
+    let mut wire = AmqpFrame::Method {
+        channel,
+        method: AmqpMethod::BasicPublish {
+            exchange: exchange.to_string(),
+            routing_key: routing_key.to_string(),
+            mandatory: false,
+            immediate: false,
+        },
+    }
+    .encode()?;
+
+    wire.extend_from_slice(
+        &AmqpFrame::Header {
+            channel,
+            header: ContentHeader {
+                class_id: 60,
+                body_size: body.len() as u64,
+                properties,
+            },
+        }
+        .encode()?,
+    );
+
+    let mut off = 0usize;
+    while off < body.len() {
+        let take = if body.len() - off < chunk_cap {
+            body.len() - off
+        } else {
+            chunk_cap
+        };
+        wire.extend_from_slice(
+            &AmqpFrame::Body {
+                channel,
+                chunk: body[off..off + take].to_vec(),
+            }
+            .encode()?,
+        );
+        off += take;
+    }
+    Ok(wire)
+}
+
+/// AMQP 0-9-1 Topic Exchange binding matcher (`*` matches 1 dot-separated word, `#` matches 0+ words).
+pub fn amqp_topic_matches(binding_pattern: &str, routing_key: &str) -> bool {
+    let pat: Vec<&str> = if binding_pattern.is_empty() {
+        Vec::new()
+    } else {
+        binding_pattern.split('.').collect()
+    };
+    let key: Vec<&str> = if routing_key.is_empty() {
+        Vec::new()
+    } else {
+        routing_key.split('.').collect()
+    };
+    topic_dp(&pat, &key)
+}
+
+fn topic_dp(pat: &[&str], key: &[&str]) -> bool {
+    let m = pat.len();
+    let n = key.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[0][0] = true;
+    let mut i = 1usize;
+    while i <= m {
+        if pat[i - 1] == "#" {
+            dp[i][0] = dp[i - 1][0];
+        }
+        i += 1;
+    }
+    i = 1;
+    while i <= m {
+        let mut j = 1usize;
+        while j <= n {
+            if pat[i - 1] == "#" {
+                dp[i][j] = dp[i - 1][j] || dp[i][j - 1];
+            } else if pat[i - 1] == "*" || pat[i - 1] == key[j - 1] {
+                dp[i][j] = dp[i - 1][j - 1];
+            }
+            j += 1;
+        }
+        i += 1;
+    }
+    dp[m][n]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn connection_handshake_field_table_publish_and_topic_router() {
+        let mut nested = FieldTable::new();
+        nested.push(("publisher_confirms".to_string(), FieldValue::Bool(true)));
+        nested.push(("consumer_cancel_notify".to_string(), FieldValue::Bool(true)));
+
+        let mut props = FieldTable::new();
+        props.push((
+            "product".to_string(),
+            FieldValue::LongString("rattle-amqp".to_string()),
+        ));
+        props.push(("capabilities".to_string(), FieldValue::Table(nested)));
+        props.push((
+            "tags".to_string(),
+            FieldValue::Array(vec![FieldValue::I64(42), FieldValue::F64(3.5)]),
+        ));
+
+        let start = AmqpFrame::Method {
+            channel: 0,
+            method: AmqpMethod::ConnectionStart {
+                version_major: 0,
+                version_minor: 9,
+                server_properties: props,
+                mechanisms: "PLAIN AMQPLAIN".to_string(),
+                locales: "en_US".to_string(),
+            },
+        };
+        let wire = start.encode().unwrap();
+        let (dec, used) = AmqpFrame::decode(&wire).unwrap();
+        assert_eq!(used, wire.len());
+        assert_eq!(dec, start);
+
+        // Multi-frame Basic.Publish + ContentHeader + 3 Body chunks + Heartbeat
+        let mut hdrs = FieldTable::new();
+        hdrs.push(("x-request-id".to_string(), FieldValue::LongString("req_77".to_string())));
+        let basic_props = BasicProperties {
+            content_type: Some("application/json".to_string()),
+            headers: Some(hdrs),
+            delivery_mode: Some(2),
+            message_id: Some("msg_99".to_string()),
+            timestamp: Some(1_735_000_000),
+            ..BasicProperties::default()
+        };
+        let payload = b"{\"market\":\"MODEL_A_USDT\",\"settled\":true}";
+        let mut stream = encode_basic_publish_frames(
+            1,
+            "trades.topic",
+            "market.model_a.settled",
+            basic_props.clone(),
+            payload,
+            16,
+        )
+        .unwrap();
+        stream.extend_from_slice(&AmqpFrame::Heartbeat.encode().unwrap());
+
+        let mut cursor = 0usize;
+        let mut frames = Vec::new();
+        while cursor < stream.len() {
+            let (f, n) = AmqpFrame::decode(&stream[cursor..]).unwrap();
+            frames.push(f);
+            cursor += n;
+        }
+        assert_eq!(frames.len(), 6); // Method + Header + 3x16B Body + Heartbeat
+        let mut reassembled = Vec::new();
+        for f in &frames {
+            if let AmqpFrame::Body { chunk, .. } = f {
+                reassembled.extend_from_slice(chunk);
+            }
+        }
+        assert_eq!(reassembled, payload);
+
+        // Topic matching
+        assert!(amqp_topic_matches("market.*.settled", "market.model_a.settled"));
+        assert!(!amqp_topic_matches("market.*.settled", "market.us.model_a.settled"));
+        assert!(amqp_topic_matches("market.#.settled", "market.settled"));
+        assert!(amqp_topic_matches("market.#.settled", "market.us.east.model_a.settled"));
+        assert!(amqp_topic_matches("#", "a.b.c"));
+    }
+}
